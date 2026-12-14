@@ -186,6 +186,26 @@ We provide pretrained weights for DOVE and DOVE-2B.
 > **Note:** The included `finetune/accelerate_config.yaml` is configured for 4 GPUs. Check `nvidia-smi` first and set its `gpu_ids` to idle physical GPU IDs (currently `0, 1, 2, 3`); use LoRA fine-tuning if memory is limited.
 > All training entry points use the shared Accelerate configuration and default
 > to DeepSpeed ZeRO-2 (`finetune/configs/zero2.yaml`).
+> For multi-node training, share `output_dir` and the dataset cache across nodes.
+> Allow space for one extra checkpoint during saves. Set `checkpointing_limit: 1`
+> to keep only the latest checkpoint. When branching from an older checkpoint,
+> use a new `output_dir` to avoid overwriting later steps.
+
+Training and resume notes:
+
+- Stage-2 chooses the modality once per global microbatch (`image_ratio`) before
+  degradation. Frames share a VAE batch, not a temporal context. Leave VAE
+  slicing enabled if memory is limited.
+- New checkpoints include `data_state.json`. Keep the dataset order, seed,
+  batch size, world size and accumulation unchanged for reproducible sampling.
+  Older checkpoints still load; their data position is estimated from the step.
+  The new sampling and validation RNG streams need not match older runs.
+- With `is_latent: true`, Stage-1 caches each HQ/LQ pair under `video_latent/v2`.
+  Old caches are left untouched. Only set `reuse_legacy_latents: true` if the
+  original data, VAE and degradation settings match. Ambiguous stems are rebuilt.
+- Set `validation_ref_videos: null` for no-reference validation. Adjust
+  `validation_metric_batch_size` (default 4, set to 1 for frame-wise evaluation)
+  to fit available memory.
 
 - Prepare Datasets and Pretrained Models. Download the following resources and place them in the specified directories:
 

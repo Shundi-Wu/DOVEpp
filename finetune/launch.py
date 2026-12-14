@@ -156,6 +156,9 @@ def validate_config(config: dict[str, Any]) -> None:
     # Args.parse_args performs this conversion after argparse. Mirror it here
     # so every composed YAML is type-checked before Accelerate starts ranks.
     validation_args = copy.deepcopy(config["args"])
+    if validation_args.get("resume_from_checkpoint") is not None:
+        # The training process runs from FINETUNE_DIR, not the launcher's cwd.
+        validation_args["resume_from_checkpoint"] = FINETUNE_DIR / validation_args["resume_from_checkpoint"]
     resolution = validation_args.get("train_resolution")
     if isinstance(resolution, str):
         try:

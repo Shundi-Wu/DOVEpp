@@ -29,36 +29,36 @@ from diffusers.pipelines import DiffusionPipeline
 from diffusers.utils.export_utils import export_to_video
 from peft import LoraConfig, get_peft_model_state_dict, set_peft_model_state_dict
 from PIL import Image
-from safetensors.torch import save_file
 from torch.utils.data import DataLoader, Dataset
 from tqdm import tqdm
 
 from finetune.constants import LOG_LEVEL, LOG_NAME
 from finetune.datasets import RealSRDataset, RealSRImageVideoDataset
+from finetune.datasets.sampling import TrainingSampler, isolated_rng
 from finetune.datasets.utils import (
     load_images,
     load_prompts,
     load_videos,
+    prompt_filename,
     preprocess_image_with_resize,
     preprocess_video_with_resize,
     preprocess_video_match,
-    crop_padded_video,
-    save_and_reload_video
+    pad_validation_video,
+    save_cache,
 )
 from finetune.schemas import Args, Components, State
 from finetune.utils import (
     cast_training_params,
     free_memory,
-    get_intermediate_ckpt_path,
-    get_latest_ckpt_path_to_resume_from,
     get_memory_statistics,
     get_optimizer,
+    get_resume_step,
+    prune_checkpoints,
     string_to_filename,
-    unload_model,
     unwrap_model,
     evaluate_video_metrics,
 )
-from finetune.utils.metric_utils import EdgeDetectionModel
+from finetune.utils.metric_utils import EdgeDetectionModel, fr_metrics
 from finetune.utils.RAFT.raft_bi import RAFT_bi
 
 logger = get_logger(LOG_NAME, LOG_LEVEL)
@@ -217,96 +217,66 @@ class Trainer:
 
     def prepare_dataset(self) -> None:
         logger.info("Initializing dataset and dataloader")
-
-        if self.args.model_type == "i2v":
-            self.dataset = I2VDatasetWithResize(
-                **(self.args.model_dump()),
-                device=self.accelerator.device,
-                max_num_frames=self.state.train_frames,
-                height=self.state.train_height,
-                width=self.state.train_width,
-                trainer=self,
-            )
-        elif self.args.model_type == "t2v":
-            self.dataset = T2VDatasetWithResize(
-                **(self.args.model_dump()),
-                device=self.accelerator.device,
-                max_num_frames=self.state.train_frames,
-                height=self.state.train_height,
-                width=self.state.train_width,
-                trainer=self,
-            )
-        elif self.args.model_type == "sr":
-            self.dataset = SRDataset(
-                **(self.args.model_dump()),
-                device=self.accelerator.device,
-                max_num_frames=self.state.train_frames,
-                height=self.state.train_height,
-                width=self.state.train_width,
-                trainer=self,
-            )
-        elif self.args.model_type == "real-sr":
-            self.dataset = RealSRDataset(
-                **(self.args.model_dump()),
-                device=self.accelerator.device,
-                max_num_frames=self.state.train_frames,
-                height=self.state.train_height,
-                width=self.state.train_width,
-                trainer=self,
-            )
-        elif self.args.model_type == "real-sr-image-video":
-            self.dataset = RealSRImageVideoDataset(
-                **(self.args.model_dump()),
-                device=self.accelerator.device,
-                max_num_frames=self.state.train_frames,
-                height=self.state.train_height,
-                width=self.state.train_width,
-                trainer=self,
-            )
-        else:
-            raise ValueError(f"Invalid model type: {self.args.model_type}")
-
-        # Prepare VAE and text encoder for encoding
         self.components.vae.requires_grad_(False)
         self.components.text_encoder.requires_grad_(False)
-        vae_dtype = self.get_vae_dtype()
-        if self.components.vae.dtype != vae_dtype:
-            self.components.vae = self.components.vae.to(dtype=vae_dtype)
-        self.components.vae = self.components.vae.to(self.accelerator.device)
-        self.components.text_encoder = self.components.text_encoder.to(
-            self.accelerator.device, dtype=self.state.weight_dtype
-        )
         self.prepare_empty_prompt_cache()
 
-        # Precompute latent for video and prompt embedding
-        if self.args.is_latent or self.args.is_prompt_latent:
-            logger.info("Precomputing latent for video and prompt embedding ...")
-            tmp_data_loader = torch.utils.data.DataLoader(
-                self.dataset,
-                collate_fn=self.collate_fn,
-                batch_size=1,
-                num_workers=0,
-                pin_memory=self.args.pin_memory,
-            )
-            tmp_data_loader = self.accelerator.prepare_data_loader(tmp_data_loader)
-            for _ in tmp_data_loader:
-                ...
-            self.accelerator.wait_for_everyone()
-            logger.info("Precomputing latent for video and prompt embedding ... Done")
-            unload_model(self.components.vae)
-            unload_model(self.components.text_encoder)
-            free_memory()
-        else:
-            logger.info("Precomputing latent for video and prompt embedding is not required")
+        dataset_cls = {
+            "real-sr": RealSRDataset,
+            "real-sr-image-video": RealSRImageVideoDataset,
+        }[self.args.model_type]
+        self.dataset = dataset_cls(
+            **self.args.model_dump(),
+            device=self.accelerator.device,
+            max_num_frames=self.state.train_frames,
+            height=self.state.train_height,
+            width=self.state.train_width,
+            trainer=self,
+        )
 
-        self.data_loader = torch.utils.data.DataLoader(
+        precompute = self.args.is_cache and (self.args.is_latent or self.args.is_prompt_latent)
+        self._place_training_encoders(precompute=precompute)
+        if precompute:
+            rank, world = self.accelerator.process_index, self.accelerator.num_processes
+            self.dataset.prompt_cache.precompute(rank, world)
+            if self.args.is_latent:
+                # No collation, padding, or transfer of cached examples back to the GPU.
+                for index in range(rank, len(self.dataset), world):
+                    self.dataset.precompute_latents(index)
+            self.accelerator.wait_for_everyone()
+            self._place_training_encoders()
+            free_memory()
+
+        seed = self.args.seed
+        if seed is None:
+            seed = torch.empty((), dtype=torch.long, device=self.accelerator.device).random_()
+            seed = broadcast(seed).item()
+        self.training_sampler = TrainingSampler(
+            len(self.dataset), self.args.batch_size, self.accelerator.num_processes, seed, self.args.image_ratio
+        )
+        workers = self.args.num_workers
+        if workers and not precompute and (self.args.is_latent or not self.args.empty_prompt):
+            # A cache miss can call a GPU encoder, which cannot run in forked workers.
+            logger.warning("Using num_workers=0 because training may require online encoding in the dataset")
+            workers = 0
+        self.data_loader = DataLoader(
             self.dataset,
             collate_fn=self.collate_fn,
             batch_size=self.args.batch_size,
-            num_workers=self.args.num_workers,
+            num_workers=workers,
             pin_memory=self.args.pin_memory,
-            shuffle=True,
+            sampler=self.training_sampler,
+            generator=torch.Generator().manual_seed(seed),
         )
+
+    def _place_training_encoders(self, *, precompute: bool = False) -> None:
+        # Restore the same placement after validation, including Wan's fp32 VAE.
+        device = self.accelerator.device
+        use_vae = precompute or not (self.args.is_latent and self.args.is_cache)
+        prompts_cached = self.args.is_cache and (self.args.is_latent or self.args.is_prompt_latent)
+        use_text = not self.args.empty_prompt and (precompute or not prompts_cached)
+        self.components.vae.to(device if use_vae else "cpu", dtype=self.get_vae_dtype())
+        self.components.text_encoder.to(device if use_text else "cpu", dtype=self.state.weight_dtype)
 
     def get_vae_dtype(self) -> torch.dtype:
         """Return the dtype used by the frozen VAE during training.
@@ -327,19 +297,15 @@ class Trainer:
         if not self.args.empty_prompt:
             return
 
-        cache_root = Path(self.args.prompt_cache)
-        if not cache_root.is_absolute():
-            cache_root = Path(self.args.data_root) / "cache" / cache_root
-        cache_path = (
-            cache_root
-            / "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855.safetensors"
-        )
+        cache_path = self.args.data_root / "cache" / self.args.prompt_cache / prompt_filename("")
 
         if self.accelerator.is_main_process and not cache_path.exists():
             cache_path.parent.mkdir(parents=True, exist_ok=True)
+            self.components.text_encoder.to(self.accelerator.device, dtype=self.state.weight_dtype)
             with torch.no_grad():
                 prompt_embedding = self.encode_text("")[0].detach().cpu().contiguous()
-            save_file({"prompt_embedding": prompt_embedding}, cache_path)
+            self.components.text_encoder.to("cpu")
+            save_cache({"prompt_embedding": prompt_embedding}, cache_path)
             logger.info(f"Saved empty prompt embedding to {cache_path}")
         self.accelerator.wait_for_everyone()
 
@@ -456,18 +422,24 @@ class Trainer:
         self.lr_scheduler = lr_scheduler
 
     def prepare_for_training(self) -> None:
+        self.perceptual_metric = None
+        self.edge_detection_model = None
         if self.args.use_perceptual_loss:
-            if self.args.ea_dists_weight > 0:
-                self.edge_detection_model = EdgeDetectionModel().to(self.accelerator.device)
-                self.dists_loss = pyiqa.create_metric('dists', device=self.accelerator.device, as_loss=True)
-            elif self.args.dists_weight > 0:
-                self.dists_loss = pyiqa.create_metric('dists', device=self.accelerator.device, as_loss=True)
-            elif self.args.ea_lpips_weight > 0:
-                self.edge_detection_model = EdgeDetectionModel().to(self.accelerator.device)
-                self.lpips_loss = pyiqa.create_metric('lpips', device=self.accelerator.device, as_loss=True)
-            elif self.args.lpips_weight > 0:
-                self.lpips_loss = pyiqa.create_metric('lpips', device=self.accelerator.device, as_loss=True)
-        
+            # Preserve the existing priority when multiple weights are positive.
+            for name, weight, use_edges in (
+                ("dists", self.args.ea_dists_weight, True),
+                ("dists", self.args.dists_weight, False),
+                ("lpips", self.args.ea_lpips_weight, True),
+                ("lpips", self.args.lpips_weight, False),
+            ):
+                if weight <= 0:
+                    continue
+                self.perceptual_metric = pyiqa.create_metric(name, device=self.accelerator.device, as_loss=True)
+                self.perceptual_weight = weight
+                if use_edges:
+                    self.edge_detection_model = EdgeDetectionModel().to(self.accelerator.device)
+                break
+
         if self.args.use_optical_flow:
             self.raft = RAFT_bi("./utils/RAFT/raft-things.pth", device=self.accelerator.device)
 
@@ -487,18 +459,30 @@ class Trainer:
         self.args.train_epochs = math.ceil(self.args.train_steps / num_update_steps_per_epoch)
         self.state.num_update_steps_per_epoch = num_update_steps_per_epoch
 
+    def _compute_perceptual_loss(self, generated_video: torch.Tensor, hq_video: torch.Tensor) -> torch.Tensor:
+        if self.perceptual_metric is None:
+            return generated_video.new_zeros((), dtype=torch.float32)
+
+        # pyiqa as_loss averages over the batch, including all independent frames.
+        pred = generated_video.transpose(1, 2).flatten(0, 1).float()
+        target = hq_video.transpose(1, 2).flatten(0, 1).float()
+        loss = self.perceptual_metric(pred, target)
+        edges = self.edge_detection_model
+        if edges is not None:
+            loss = (loss + self.perceptual_metric(edges(pred), edges(target))) * 0.5
+        return loss * self.perceptual_weight
+
     def prepare_for_validation(self):
         validation_videos = load_videos(self.args.validation_dir / self.args.validation_videos)
-        if self.args.eval_metric_list != '':
-            eval_metric_list = [m.strip().lower() for m in self.args.eval_metric_list.split(',')]
-            self.eval_metric_list = {}
-            for name in eval_metric_list:
-                try:
-                    self.eval_metric_list[name] = pyiqa.create_metric(name).to(self.accelerator.device).eval()
-                except Exception as e:
-                    print(f"Failed to initialize metric '{name}': {e}")
-        else:
-            self.eval_metric_list = None
+        self.eval_metric_list = {}
+        for name in self.args.eval_metric_list.lower().split(','):
+            name = name.strip()
+            if not name or (self.args.validation_ref_videos is None and name in fr_metrics):
+                continue
+            try:
+                self.eval_metric_list[name] = pyiqa.create_metric(name, device=self.accelerator.device).eval()
+            except Exception as e:
+                logger.warning(f"Failed to initialize metric '{name}': {e}")
 
         if self.args.validation_ref_videos is not None:
             validation_ref_videos = load_images(self.args.validation_dir / self.args.validation_ref_videos)
@@ -515,6 +499,8 @@ class Trainer:
         else:
             validation_prompts = [''] * len(validation_videos)
 
+        if not len(validation_videos) == len(validation_prompts) == len(validation_images) == len(validation_ref_videos):
+            raise ValueError("Validation lists must have the same number of entries")
         self.state.validation_prompts = validation_prompts
         self.state.validation_images = validation_images
         self.state.validation_videos = validation_videos
@@ -554,26 +540,21 @@ class Trainer:
         }
         logger.info(f"Training configuration: {json.dumps(info, indent=4)}")
 
-        global_step = 0
-        first_epoch = 0
-        initial_global_step = 0
+        checkpoint = self.args.resume_from_checkpoint
+        global_step = get_resume_step(checkpoint)
+        if global_step >= self.args.train_steps:
+            logger.info(f"Already at step {global_step}; no training steps remaining.")
+            self.accelerator.end_training()
+            return
 
-        # Potentially load in the weights and states from a previous save
-        (
-            resume_from_checkpoint_path,
-            initial_global_step,
-            global_step,
-            first_epoch,
-        ) = get_latest_ckpt_path_to_resume_from(
-            resume_from_checkpoint=self.args.resume_from_checkpoint,
-            num_update_steps_per_epoch=self.state.num_update_steps_per_epoch,
-        )
-        if resume_from_checkpoint_path is not None:
-            self.accelerator.load_state(resume_from_checkpoint_path)
+        first_epoch, skip_batches = self._resume_position(checkpoint, global_step)
+        self.prepare_trackers()
+        if checkpoint is not None:
+            self.accelerator.load_state(checkpoint)
 
         progress_bar = tqdm(
             range(0, self.args.train_steps),
-            initial=initial_global_step,
+            initial=global_step,
             desc="Training steps",
             disable=not self.accelerator.is_local_main_process,
         )
@@ -592,62 +573,53 @@ class Trainer:
             logger.debug(f"Starting epoch ({epoch + 1}/{self.args.train_epochs})")
 
             self.components.transformer.train()
-            models_to_accumulate = [self.components.transformer]
 
-            for step, batch in enumerate(self.data_loader):
+            self.data_loader.set_epoch(epoch)
+            loader = self.data_loader
+            offset = skip_batches if epoch == first_epoch else 0
+            if offset:
+                loader = accelerator.skip_first_batches(loader, offset)
+                loader.set_epoch(epoch)
+            for step, batch in enumerate(loader, start=offset):
                 logger.debug(f"Starting step {step + 1}")
-                logs = {}
-
-                if self.args.is_image_video_mix:
-                    mode = 'image' if global_step % (self.args.image_step + self.args.video_step) < self.args.image_step else 'video'
-
-                with accelerator.accumulate(models_to_accumulate):
-                    # These weighting schemes use a uniform timestep sampling and instead post-weight the loss
-                    if self.args.is_image_video_mix:
-                        result = self.compute_loss(batch, mode)
-                    else:
-                        result = self.compute_loss(batch)
-
+                with accelerator.accumulate(self.components.transformer):
+                    result = self.compute_loss(batch)
                     if isinstance(result, tuple):
                         loss, loss_dict = result
                     else:
                         loss = result
-                        loss_dict = {'loss': loss.detach().item()}
+                        loss_dict = {"loss": loss.detach()}
+                    del result
                     accelerator.backward(loss)
 
                     if accelerator.sync_gradients:
                         if accelerator.distributed_type == DistributedType.DEEPSPEED:
                             grad_norm = self.components.transformer.get_global_grad_norm()
-                            # In some cases the grad norm may not return a float
-                            if torch.is_tensor(grad_norm):
-                                grad_norm = grad_norm.item()
                         else:
                             grad_norm = accelerator.clip_grad_norm_(
                                 self.components.transformer.parameters(), self.args.max_grad_norm
                             )
-                            if torch.is_tensor(grad_norm):
-                                grad_norm = grad_norm.item()
-
-                        logs["grad_norm"] = grad_norm
 
                     self.optimizer.step()
                     self.lr_scheduler.step()
                     self.optimizer.zero_grad()
 
-                # Checks if the accelerator has performed an optimization step behind the scenes
-                if accelerator.sync_gradients:
-                    progress_bar.update(1)
-                    global_step += 1
-                    self.__maybe_save_checkpoint(global_step)
+                if not accelerator.sync_gradients:
+                    continue
 
-                logs.update(loss_dict) 
-                logs["lr"] = self.lr_scheduler.get_last_lr()[0]
-                progress_bar.set_postfix(logs)
+                progress_bar.update(1)
+                global_step += 1
+                final_step = global_step >= self.args.train_steps
+                if final_step or global_step % self.args.checkpointing_steps == 0:
+                    self.__save_checkpoint(global_step, epoch, step + 1)
 
-                # Maybe run validation
-                should_run_validation = (
-                    self.args.do_validation and global_step % self.args.validation_steps == 0
-                )
+                if accelerator.is_local_main_process or accelerator.is_main_process:
+                    # Transfer the detached losses together, only on logging steps.
+                    values = torch.stack(tuple(loss_dict.values())).tolist()
+                    logs = dict(zip(loss_dict, values))
+                    logs["grad_norm"] = grad_norm.item() if torch.is_tensor(grad_norm) else grad_norm
+                    logs["lr"] = self.lr_scheduler.get_last_lr()[0]
+                    progress_bar.set_postfix(logs)
 
                 if global_step % self.args.stastic_frequency == 0:
                     memory_statistics = get_memory_statistics()
@@ -655,28 +627,31 @@ class Trainer:
                         f"Memory after iteration {global_step} (frequency: {self.args.stastic_frequency}): {json.dumps(memory_statistics, indent=4)}"
                     )
 
-                if should_run_validation:
+                if self.args.do_validation and (final_step or global_step % self.args.validation_steps == 0):
                     del loss
                     free_memory()
-                    self.validate(global_step)
+                    with self._validation_rng():
+                        self.validate(global_step)
 
-                accelerator.log(logs, step=global_step)
+                if accelerator.is_main_process:
+                    accelerator.log(logs, step=global_step)
 
-                if global_step >= self.args.train_steps:
+                if final_step:
                     break
+            if global_step >= self.args.train_steps:
+                break
 
         accelerator.wait_for_everyone()
-        self.__maybe_save_checkpoint(global_step, must_save=True)
-        if self.args.do_validation:
-            free_memory()
-            self.validate(global_step)
-
         del self.components
         free_memory()
         memory_statistics = get_memory_statistics()
         logger.info(f"Memory after training end: {json.dumps(memory_statistics, indent=4)}")
 
         accelerator.end_training()
+
+    def _validation_rng(self):
+        device = self.accelerator.device
+        return isolated_rng(devices=[device] if device.type == 'cuda' else [])
 
     def validate(self, step: int) -> None:
         logger.info("Starting validation")
@@ -739,16 +714,19 @@ class Trainer:
                 image = image.permute(1, 2, 0).cpu().numpy()
                 image = Image.fromarray(image)
 
-            if video is not None:
-                if self.args.raw_test:
-                    video = preprocess_video_match(video, is_match=True)
-                else:
-                    video = preprocess_video_with_resize(
-                        video, self.state.train_frames, self.state.train_height, self.state.train_width
-                    )
-                # Convert video tensor (F, C, H, W) to list of PIL images
-                video_pil = video.round().clamp(0, 255).to(torch.uint8)
-                video_pil = [Image.fromarray(frame.permute(1, 2, 0).cpu().numpy()) for frame in video_pil]
+            if self.args.raw_test:
+                video = preprocess_video_match(video)
+            else:
+                video = preprocess_video_with_resize(
+                    video, self.state.train_frames, self.state.train_height, self.state.train_width
+                )
+            # All SR validation paths upscale by four. Without GT use the unpadded input.
+            target_f, _, height, width = video.shape
+            target_h, target_w = height * 4, width * 4
+            video_pil = video.round().clamp(0, 255).to(torch.uint8)
+            video_pil = [Image.fromarray(frame.permute(1, 2, 0).cpu().numpy()) for frame in video_pil]
+            if self.args.raw_test:
+                video = pad_validation_video(video)
 
             if ref_video is not None:
                 if self.args.raw_test:
@@ -757,6 +735,8 @@ class Trainer:
                     ref_video = preprocess_video_with_resize(
                         ref_video, self.state.train_frames, self.state.train_height, self.state.train_width
                     )
+
+                target_f, _, target_h, target_w = ref_video.shape
 
             logger.debug(
                 f"Validating sample {i + 1}/{num_validation_samples} on process {accelerator.process_index}. Prompt: {prompt}",
@@ -780,7 +760,6 @@ class Trainer:
                 validation_artifacts_tensor = validation_artifacts[0][1].to(torch.float32)
                 # [F, C, H, W] // 0, 1
                 validation_artifacts_tensor = validation_artifacts_tensor.permute(1, 0, 2, 3).contiguous()
-                target_f, _, target_h, target_w = ref_video.shape
                 validation_artifacts_tensor = validation_artifacts_tensor[:target_f, :, :target_h, :target_w]
 
                 _video_tensor = (validation_artifacts_tensor * 255).clamp(0, 255).to(torch.uint8)
@@ -789,7 +768,8 @@ class Trainer:
                 validation_artifacts = [("video", pil_frames)]
             else:
                 # For PIL List Output
-                validation_artifacts = [("video", crop_padded_video(validation_artifacts[0][1], ref_video))]
+                frames = validation_artifacts[0][1][:target_f]
+                validation_artifacts = [("video", [im.crop((0, 0, target_w, target_h)) for im in frames])]
                 # [F, C, H, W] // 0, 1 (pyiqa 要求)
                 transform = transforms.ToTensor()
                 validation_artifacts_tensor = torch.stack([transform(frame) for frame in validation_artifacts[0][1]], dim=0).to(torch.float32)
@@ -797,13 +777,14 @@ class Trainer:
             if ref_video is not None:
                 ref_video = ref_video.to(torch.float32).clamp(0, 255) / 255.0
             
-            if self.eval_metric_list is not None:
+            if self.eval_metric_list:
                 results_dict = evaluate_video_metrics(
                     pred_video=validation_artifacts_tensor,
                     ref_video=ref_video,
                     models=self.eval_metric_list,
                     device=self.accelerator.device,
                     name=name_file,
+                    batch_size=self.args.validation_metric_batch_size,
                 )
                 all_processes_metrics.append(results_dict)
 
@@ -854,7 +835,7 @@ class Trainer:
         all_metrics = gather_object(all_processes_metrics)
 
         if accelerator.is_main_process:
-            if self.eval_metric_list is not None:
+            if all_metrics and all_metrics[0]:
                 metric_names = all_metrics[0].keys()
                 averaged_metrics = {
                     name: round(np.mean([m[name] for m in all_metrics]), 4) for name in metric_names
@@ -882,13 +863,8 @@ class Trainer:
                     )
 
         ##########  Clean up  ##########
-        if self.state.using_deepspeed:
-            del pipe
-            # Unload models except those needed for training
-            self.__move_components_to_cpu(unload_list=self.UNLOAD_LIST)
-        else:
+        if not self.state.using_deepspeed:
             pipe.remove_all_hooks()
-            del pipe
             # Load models except those not needed for training
             self.__move_components_to_device(
                 dtype=self.state.weight_dtype, ignore_list=self.UNLOAD_LIST
@@ -898,6 +874,8 @@ class Trainer:
             # Change trainable weights back to fp32 to keep with dtype after prepare the model
             cast_training_params([self.components.transformer], dtype=torch.float32)
 
+        del pipe
+        self._place_training_encoders()
         free_memory()
         accelerator.wait_for_everyone()
         ################################
@@ -917,12 +895,29 @@ class Trainer:
         self.prepare_optimizer()
         self.prepare_for_training()
         if self.args.do_validation:
-            self.prepare_for_validation()
-        self.prepare_trackers()
+            with self._validation_rng():
+                self.prepare_for_validation()
         self.train()
 
     def collate_fn(self, examples: List[Dict[str, Any]]):
-        raise NotImplementedError
+        batch = {"prompt_embeddings": torch.stack([x["prompt_embedding"] for x in examples])}
+        # S1 cached latents retain a leading singleton batch; raw pixels do not.
+        cached = examples[0].get("encoded_hq_video") is not None
+        combine = torch.cat if cached else torch.stack
+        for quality in ("hq", "lq"):
+            key = ("encoded_" if cached else "") + quality + "_video"
+            batch[key + "s"] = combine([x[key] for x in examples])
+        return batch
+
+    @staticmethod
+    def _map_frames(fn, video: torch.Tensor) -> torch.Tensor:
+        # Stage-2 encodes/decodes independent frames, not a temporally compressed clip.
+        batch, _, frames, _, _ = video.shape
+        if frames == 1:
+            return fn(video)
+        inputs = video.transpose(1, 2).flatten(0, 1).unsqueeze(2)
+        outputs = fn(inputs).squeeze(2)
+        return outputs.unflatten(0, (batch, frames)).transpose(1, 2).contiguous()
 
     def load_components(self) -> Components:
         raise NotImplementedError
@@ -939,7 +934,8 @@ class Trainer:
         # shape of output text: [batch size, sequence length, embedding dimension]
         raise NotImplementedError
 
-    def compute_loss(self, batch) -> torch.Tensor:
+    def compute_loss(self, batch) -> torch.Tensor | Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
+        """Return the loss, optionally with a nonempty dict of detached scalars on the same device."""
         raise NotImplementedError
 
     def validation_step(self) -> List[Tuple[str, Image.Image | List[Image.Image]]]:
@@ -969,14 +965,6 @@ class Trainer:
                     else:
                         component = component.to(self.accelerator.device, dtype=dtype)
                     setattr(self.components, name, component)
-
-    def __move_components_to_cpu(self, unload_list: List[str] = []):
-        unload_list = set(unload_list)
-        components = self.components.model_dump()
-        for name, component in components.items():
-            if not isinstance(component, type) and hasattr(component, "to"):
-                if name in unload_list:
-                    setattr(self.components, name, component.to("cpu"))
 
     def load_transformer_for_lora_resume(self):
         """Reload the base transformer used by a resumed DeepSpeed LoRA run."""
@@ -1051,21 +1039,48 @@ class Trainer:
         self.accelerator.register_save_state_pre_hook(save_model_hook)
         self.accelerator.register_load_state_pre_hook(load_model_hook)
 
-    def __maybe_save_checkpoint(self, global_step: int, must_save: bool = False):
-        if (
-            self.accelerator.distributed_type == DistributedType.DEEPSPEED
-            or self.accelerator.is_main_process
-        ):
-            if must_save or global_step % self.args.checkpointing_steps == 0:
-                # for training
-                save_path = get_intermediate_ckpt_path(
-                    checkpointing_limit=self.args.checkpointing_limit,
-                    step=global_step,
-                    output_dir=self.args.output_dir,
-                )
-                self.accelerator.save_state(save_path, safe_serialization=True)
+    def _data_layout(self):
+        return {
+            "samples": len(self.dataset),
+            "batch_size": self.args.batch_size,
+            "world_size": self.accelerator.num_processes,
+            "accumulation": self.args.gradient_accumulation_steps,
+        }
+
+    def _resume_position(self, checkpoint, global_step):
+        if checkpoint is None:
+            return 0, 0
+        path = checkpoint / "data_state.json"
+        if path.is_file():
+            data = json.loads(path.read_text())
+            if data["layout"] == self._data_layout() and data["step"] == global_step:
+                self.training_sampler.seed = data["seed"]
+                return data["epoch"], data["batch"]
+        logger.warning("Missing or incompatible sampler state; estimating data position from step %d", global_step)
+        epoch, updates = divmod(global_step, self.state.num_update_steps_per_epoch)
+        return epoch, updates * self.args.gradient_accumulation_steps
+
+    def __save_checkpoint(self, global_step: int, epoch: int, batches: int):
+        accelerator = self.accelerator
+        save_path = self.args.output_dir / f"checkpoint-{global_step}"
+        accelerator.save_state(str(save_path), safe_serialization=True)
+        # Each rank writes its own state. Prune only after every shard is saved.
+        accelerator.wait_for_everyone()
+        if accelerator.is_main_process:
+            # Record consumed microbatches, not the worker-prefetched sampler cursor.
+            if batches == len(self.data_loader):
+                epoch, batches = epoch + 1, 0
+            data = {
+                "step": global_step, "seed": self.training_sampler.seed,
+                "epoch": epoch, "batch": batches, "layout": self._data_layout(),
+            }
+            (save_path / "data_state.json").write_text(json.dumps(data))
+            prune_checkpoints(save_path, self.args.checkpointing_limit)
+        accelerator.wait_for_everyone()
 
     def save_args_and_state(self):
+        if not self.accelerator.is_main_process:
+            return
         output_path = Path(self.args.output_dir)
         output_path.mkdir(parents=True, exist_ok=True)
 
@@ -1084,6 +1099,8 @@ class Trainer:
                 json.dump(ds_config, f, indent=2)
 
     def save_trainable_param_status(self):
+        if not self.accelerator.is_main_process:
+            return
         param_status = {}
 
         for name, param in self.components.transformer.named_parameters():

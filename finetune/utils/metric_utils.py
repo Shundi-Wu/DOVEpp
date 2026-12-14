@@ -1,10 +1,11 @@
 import torch
 import numpy as np
 import pyiqa
+from pyiqa.default_model_configs import DEFAULT_CONFIGS
 import torchvision.transforms as transforms
 from torch import nn 
 
-fr_metrics = ['psnr', 'ssim', 'lpips', 'dists']  # full-reference metrics
+fr_metrics = {name for name, cfg in DEFAULT_CONFIGS.items() if cfg.get('metric_mode') == 'FR'}
 
 def rgb_to_y(img):
     # img: [B, 3, H, W] in [0,1]
@@ -16,130 +17,68 @@ def crop_border(img, crop):
     # C, H, W
     return img[:, :, crop:-crop, crop:-crop]
 
-def crop_img_center(img, target_h, target_w):
-    # C, H, W
-    _, h, w = img.shape
-    top = max((h - target_h) // 2, 0)
-    left = max((w - target_w) // 2, 0)
-    return img[:, top:top+target_h, left:left+target_w]
-
-def crop_img_top_left(img, target_h, target_w):
-    # Crop image from top-left corner to (target_h, target_w)
-    return img[:, :target_h, :target_w]
-
 def match_resolution(gt_frames, pred_frames, is_center=False, name=None):
-    t = min(gt_frames.shape[0], pred_frames.shape[0])
-    gt_frames = gt_frames[:t]
-    pred_frames = pred_frames[:t]
-    _, _, h_g, w_g = gt_frames.shape
-    _, _, h_p, w_p = pred_frames.shape
+    frames, _, height, width = map(min, zip(gt_frames.shape, pred_frames.shape))
 
-    target_h = min(h_g, h_p)
-    target_w = min(w_g, w_p)
-    
-    if (h_g != h_p or w_g != w_p) and name:
-        if is_center:
-            print(f"[{name}] Resolution mismatch detected: GT is ({h_g}, {w_g}), Pred is ({h_p}, {w_p}). Both GT and Pred were center cropped to ({target_h}, {target_w}).")
-        else:
-            print(f"[{name}] Resolution mismatch detected: GT is ({h_g}, {w_g}), Pred is ({h_p}, {w_p}). Both GT and Pred were top-left cropped to ({target_h}, {target_w}).")
+    def crop(video):
+        top = (video.shape[-2] - height) // 2 if is_center else 0
+        left = (video.shape[-1] - width) // 2 if is_center else 0
+        return video[:frames, :, top:top + height, left:left + width]
 
-    if is_center:
-        gt_frames = torch.stack([crop_img_center(f, target_h, target_w) for f in gt_frames])
-        pred_frames = torch.stack([crop_img_center(f, target_h, target_w) for f in pred_frames])
-    else:
-        gt_frames = torch.stack([crop_img_top_left(f, target_h, target_w) for f in gt_frames])
-        pred_frames = torch.stack([crop_img_top_left(f, target_h, target_w) for f in pred_frames])
+    if name and gt_frames.shape != pred_frames.shape:
+        print(f"[{name}] Matching GT and prediction to {frames} frames at {height}x{width}")
+    return crop(gt_frames), crop(pred_frames)
 
-    return gt_frames, pred_frames
 
 @torch.no_grad()
 def evaluate_video_metrics(
     pred_video: torch.Tensor,
     ref_video: torch.Tensor = None,
-    models: dict = {},
+    models: dict = None,
     crop: int = 0,
     test_y_channel: bool = False,
     device: torch.device = None,
     batch_mode: bool = False,
     name: str = None,
+    batch_size: int | None = None,
 ) -> dict:
-    """
-    Compute quality metrics between predicted and reference video.
-    
-    Args:
-        pred_video: [F, C, H, W] in [0,1]
-        ref_video: [F, C, H, W] in [0,1] or None
-        models: dict of {metric_name: metric_model}
-        crop: border cropping before metric
-        test_y_channel: convert RGB to Y
-        device: torch.device
-        batch_mode: whether to compute in batch
-
-    Returns:
-        dict: {metric_name: value}
-    """
+    """Evaluate [F,C,H,W] clips in [0,1], weighting the final short batch by frame count."""
     if device is None:
         device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-
-    # If ref_video exists, match resolution and assert shape
     if ref_video is not None:
         ref_video, pred_video = match_resolution(ref_video, pred_video, name=name)
-        assert pred_video.shape == ref_video.shape, f"Shape mismatch: Pred {pred_video.shape}, Ref {ref_video.shape}"
-        ref_video = ref_video.to(device)
+    if batch_size is None:
+        batch_size = len(pred_video) if batch_mode else 1
+    if batch_size < 1 or not len(pred_video):
+        raise ValueError("Expected a nonempty video and positive metric batch size")
 
-    pred_video = pred_video.to(device)
-    results = {}
+    active = {}
+    for metric, model in (models or {}).items():
+        needs_ref = metric in fr_metrics or getattr(model, 'metric_mode', None) == 'FR'
+        if not needs_ref or ref_video is not None:
+            active[metric] = (model, needs_ref)
+    if not active:
+        return {}
 
-    if batch_mode:
-        for name, model in models.items():
-            pred_eval = pred_video
-            gt_eval = ref_video if ref_video is not None else None
-
+    scores = {metric: [] for metric in active}
+    for start in range(0, len(pred_video), batch_size):
+        pred = pred_video[start:start + batch_size].to(device)
+        if crop > 0:
+            pred = crop_border(pred, crop)
+        if ref_video is not None:
+            ref = ref_video[start:start + batch_size].to(device)
             if crop > 0:
-                pred_eval = crop_border(pred_eval, crop)
-                if gt_eval is not None:
-                    gt_eval = crop_border(gt_eval, crop)
+                ref = crop_border(ref, crop)
+            pair = (rgb_to_y(pred), rgb_to_y(ref)) if test_y_channel else (pred, ref)
+        for metric, (model, needs_ref) in active.items():
+            score = model(*pair) if needs_ref else model(pred)
+            scores[metric].append(score.double().mean() * len(pred))
 
-            if test_y_channel and gt_eval is not None and name in fr_metrics:
-                pred_eval = rgb_to_y(pred_eval)
-                gt_eval = rgb_to_y(gt_eval)
+    return {
+        metric: round((torch.stack(values).sum() / len(pred_video)).item(), 4)
+        for metric, values in scores.items()
+    }
 
-            if name in fr_metrics and gt_eval is not None:
-                score = model(pred_eval, gt_eval)
-            else:
-                score = model(pred_eval)
-
-            results[name] = round(score.mean().item(), 4)
-
-    else:
-        res_dict = {name: [] for name in models}
-        for pred_idx in range(pred_video.shape[0]):
-            pred = pred_video[pred_idx].unsqueeze(0)
-            gt = ref_video[pred_idx].unsqueeze(0) if ref_video is not None else None
-
-            for name, model in models.items():
-                pred_eval = pred
-                gt_eval = gt
-
-                if crop > 0:
-                    pred_eval = crop_border(pred_eval, crop)
-                    if gt_eval is not None:
-                        gt_eval = crop_border(gt_eval, crop)
-
-                if test_y_channel and gt_eval is not None and name in fr_metrics:
-                    pred_eval = rgb_to_y(pred_eval)
-                    gt_eval = rgb_to_y(gt_eval)
-
-                if name in fr_metrics and gt_eval is not None:
-                    val = model(pred_eval, gt_eval).item()
-                else:
-                    val = model(pred_eval).item()
-
-                res_dict[name].append(val)
-
-        results = {k: round(np.mean(v), 4) for k, v in res_dict.items()}
-
-    return results
 
 if __name__ == '__main__':
     pred_path = 'results/Val-Metric-Demo-Retest/000.mp4'

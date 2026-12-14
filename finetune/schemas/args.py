@@ -4,7 +4,10 @@ import logging
 from pathlib import Path
 from typing import Any, List, Literal, Tuple
 
-from pydantic import BaseModel, ValidationInfo, field_validator
+from pydantic import (
+    BaseModel, DirectoryPath, Field, NonNegativeInt, PositiveInt,
+    ValidationInfo, field_validator, model_validator,
+)
 
 
 class Args(BaseModel):
@@ -17,7 +20,7 @@ class Args(BaseModel):
     ########## Output ##########
     output_dir: Path = Path("train_results/{:%Y-%m-%d-%H-%M-%S}".format(datetime.datetime.now()))
     report_to: Literal["tensorboard", "wandb", "all"] | None = None
-    tracker_name: str = "DOVE"
+    tracker_name: str = "DOVEpp"
 
     ########## Data ###########
     data_root: Path
@@ -27,18 +30,18 @@ class Args(BaseModel):
     video_column: Path
 
     ########## Training #########
-    resume_from_checkpoint: Path | None = None
+    resume_from_checkpoint: DirectoryPath | None = None
 
     seed: int | None = None
-    train_epochs: int
-    train_steps: int | None = None
-    checkpointing_steps: int = 200
-    checkpointing_limit: int = 10
+    train_epochs: NonNegativeInt
+    train_steps: PositiveInt | None = None
+    checkpointing_steps: PositiveInt = 200
+    checkpointing_limit: PositiveInt = 10
 
-    batch_size: int
-    gradient_accumulation_steps: int = 1
+    batch_size: PositiveInt
+    gradient_accumulation_steps: PositiveInt = 1
 
-    train_resolution: Tuple[int, int, int]  # shape: (frames, height, width)
+    train_resolution: Tuple[PositiveInt, PositiveInt, PositiveInt]  # frames, height, width
     crop_mode: str = "random_crop" # for sr
 
     mixed_precision: Literal["no", "fp16", "bf16"]
@@ -53,19 +56,19 @@ class Args(BaseModel):
     max_grad_norm: float = 1.0
 
     lr_scheduler: str = "constant_with_warmup"
-    lr_warmup_steps: int = 100
+    lr_warmup_steps: NonNegativeInt = 100
     lr_num_cycles: int = 1
     lr_power: float = 1.0
     lr_warmup_type: str = "linear"
 
-    num_workers: int = 8
+    num_workers: NonNegativeInt = 8
     pin_memory: bool = True
 
     gradient_checkpointing: bool = True
     enable_slicing: bool = True
     enable_tiling: bool = True
     nccl_timeout: int = 1800
-    stastic_frequency: int = 100
+    stastic_frequency: PositiveInt = 100
 
     ########## Lora ##########
     rank: int = 128
@@ -74,24 +77,26 @@ class Args(BaseModel):
 
     ########## Validation ##########
     do_validation: bool = False
-    validation_steps: int | None
+    validation_steps: PositiveInt | None
     validation_dir: Path | None  # if set do_validation, should not be None
     validation_prompts: str | None  # if set do_validation, should not be None
     validation_images: str | None  # if set do_validation and model_type == i2v, should not be None
     validation_videos: str | None  # if set do_validation and model_type == v2v, should not be None
-    validation_ref_videos: str | None
-    gen_fps: int = 15
+    validation_ref_videos: str | None = None
+    validation_metric_batch_size: PositiveInt = 4
+    gen_fps: PositiveInt = 15
     raw_test: bool = False # Whether to use raw image for validation
-    num_inference_steps: int = 50
+    num_inference_steps: PositiveInt = 50
     eval_metric_list: str = '' # ["psnr", "ssim", "lpips", "dists", "clipiqa", "musiq", "maniqa", 'niqe']
 
     ########## SR ##########
     is_latent: bool = False
     is_prompt_latent: bool = False
     is_cache: bool = True
+    reuse_legacy_latents: bool = False
     prompt_cache: str = "prompt_embeddings"
     empty_prompt: bool = True
-    empty_ratio: float = 0.0 # The ratio of empty prompt in the training set
+    empty_ratio: float = Field(0.0, ge=0, le=1)
     sr_noise_step: int = 399
     degradation_config: str = "configs/degradation.yaml"  # if set model_type == real-sr, should not be None
     is_image_video_mix: bool = False # Whether to use video and image mix for training
@@ -99,7 +104,7 @@ class Args(BaseModel):
     video_step: int = 0
     use_optical_flow: bool = False # Whether to use optical flow
     is_learnable_fuse: bool = False # Whether to use learnable optical flow
-    image_ratio: float = 0.0 # The ratio of image and video in the training set
+    image_ratio: float = Field(0.0, ge=0, le=1)
 
     ########## Flow Match ##########
     noise_step: int = 700
@@ -107,7 +112,7 @@ class Args(BaseModel):
     # Fixed, already-shifted flow-matching noise level used by the one-step
     # Wan restoration objective. This is intentionally separate from the
     # CogVideoX discrete ``sr_noise_step``.
-    flow_sigma: float = 0.4
+    flow_sigma: float = Field(0.4, gt=0, le=1)
 
     ########## GAN ##########
     diffusion_gan_max_timestep: int = 1000
@@ -122,14 +127,20 @@ class Args(BaseModel):
     frame_diff_weight: float = 0.0
 
 
-    @field_validator("image_column")
-    def validate_image_column(cls, v: str | None, info: ValidationInfo) -> str | None:
-        values = info.data
-        if values.get("model_type") == "i2v" and not v:
-            logging.warning(
-                "No `image_column` specified for i2v model. Will automatically extract first frames from videos as conditioning images."
-            )
-        return v
+    @model_validator(mode="after")
+    def validate_training_mode(self):
+        if self.train_steps is None and self.train_epochs == 0:
+            raise ValueError("train_epochs must be positive when train_steps is not set")
+        if self.is_image_video_mix:
+            raise ValueError("is_image_video_mix is unsupported; use image_ratio for Stage-2")
+        if self.model_name in {"dove-s2", "wan-s2"} and self.model_type != "real-sr-image-video":
+            raise ValueError("Stage-2 requires model_type=real-sr-image-video")
+        if self.model_type == "real-sr-image-video":
+            if self.is_latent:
+                raise ValueError("real-sr-image-video does not support cached video latents (is_latent)")
+            if self.image_column is None or self.image_data_root is None:
+                raise ValueError("real-sr-image-video requires image_column and image_data_root")
+        return self
 
     @field_validator("validation_dir", "validation_videos")
     def validate_validation_required_fields(cls, v: Any, info: ValidationInfo) -> Any:
@@ -219,6 +230,7 @@ class Args(BaseModel):
         parser.add_argument("--video_column", type=str, required=True)
         parser.add_argument("--train_resolution", type=str, required=True)
         parser.add_argument("--report_to", type=str, required=True)
+        parser.add_argument("--tracker_name", default=argparse.SUPPRESS)
         parser.add_argument("--crop_mode", type=str, default="random_crop") # for sr
 
         # Training hyperparameters
@@ -276,6 +288,7 @@ class Args(BaseModel):
         parser.add_argument("--validation_images", type=str, default=None)
         parser.add_argument("--validation_videos", type=str, default=None)
         parser.add_argument("--validation_ref_videos", type=str, default=None)
+        parser.add_argument("--validation_metric_batch_size", type=int, default=argparse.SUPPRESS)
         parser.add_argument("--gen_fps", type=int, default=15)
         parser.add_argument("--raw_test", type=lambda x: x.lower() == 'true', default=False)
         parser.add_argument("--num_inference_steps", type=int, default=50)
@@ -285,6 +298,7 @@ class Args(BaseModel):
         parser.add_argument("--is_latent", type=lambda x: x.lower() == 'true', default=False)
         parser.add_argument("--is_prompt_latent", type=lambda x: x.lower() == 'true', default=False)
         parser.add_argument("--is_cache", type=lambda x: x.lower() == 'true', default=True)
+        parser.add_argument("--reuse_legacy_latents", type=lambda x: x.lower() == 'true', default=False)
         parser.add_argument("--empty_prompt", type=lambda x: x.lower() == 'true', default=True)
         parser.add_argument("--empty_ratio", type=float, default=0.0) # The ratio of empty prompt in the training set
         parser.add_argument("--prompt_cache", type=str, default="prompt_embeddings")

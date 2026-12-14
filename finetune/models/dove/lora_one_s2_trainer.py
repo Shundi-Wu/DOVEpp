@@ -13,18 +13,14 @@ from PIL import Image
 from transformers import AutoTokenizer, T5EncoderModel
 from typing_extensions import override
 
+from finetune.datasets.utils import normalize_video
 from finetune.schemas import Components
 from finetune.trainer import Trainer
 from finetune.utils import unwrap_model
-from finetune.utils.metric_utils import EdgeDetectionModel
 
 from ..utils import register
-from functools import partial
-from torchvision import transforms
 from diffusers.pipelines.cogvideo.pipeline_output import CogVideoXPipelineOutput
 
-import pyiqa
-import random
 
 class DOVES2Trainer(Trainer):
     UNLOAD_LIST = ["text_encoder", "vae"]
@@ -89,60 +85,15 @@ class DOVES2Trainer(Trainer):
         )[0]
         return prompt_embedding
 
-    @override
-    def collate_fn(self, samples: List[Dict[str, Any]]) -> Dict[str, Any]:
-        ret = {"encoded_hq_videos": [], "encoded_lq_videos": [], "hq_videos": [], "lq_videos": [], "hq_images": [], "lq_images": [], "prompts": [], "prompt_embeddings": [], "video_metadatas": [], "encoded_video_metadatas": []}
-
-        for sample in samples:
-            ret["hq_videos"].append(sample["hq_video"])
-            ret["lq_videos"].append(sample["lq_video"])
-            ret["hq_images"].append(sample["hq_image"])
-            ret["lq_images"].append(sample["lq_image"])
-            ret["prompts"].append(sample["prompt"])
-            ret["prompt_embeddings"].append(sample["prompt_embedding"])
-            ret["video_metadatas"].append(sample["video_metadata"])
-            if sample["encoded_hq_video"] != None:
-                ret["encoded_hq_videos"].append(sample["encoded_hq_video"])
-            if sample["encoded_lq_video"] != None:
-                ret["encoded_lq_videos"].append(sample["encoded_lq_video"])
-            if sample["encoded_video_metadata"] != None:
-                ret["encoded_video_metadatas"].append(sample["encoded_video_metadata"])
-
-        ret["hq_videos"] = torch.stack(ret["hq_videos"])
-        ret["lq_videos"] = torch.stack(ret["lq_videos"])
-        ret["hq_images"] = torch.stack(ret["hq_images"])
-        ret["lq_images"] = torch.stack(ret["lq_images"])
-        ret["prompt_embeddings"] = torch.stack(ret["prompt_embeddings"])
-        if len(ret["encoded_hq_videos"]) > 0:
-            ret["encoded_hq_videos"] = torch.stack(ret["encoded_hq_videos"])
-        if len(ret["encoded_lq_videos"]) > 0:
-            ret["encoded_lq_videos"] = torch.stack(ret["encoded_lq_videos"])
-
-        return ret
+    def decode_latents(self, latent: torch.Tensor) -> torch.Tensor:
+        return self.components.vae.decode(latent).sample
 
     @override
-    def compute_loss(self, batch) -> torch.Tensor:
-        is_image_batch = random.random() < self.args.image_ratio
-
+    def compute_loss(self, batch) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
         prompt_embedding = batch["prompt_embeddings"]
-        if self.args.is_latent:
-            lq_latent = batch["encoded_lq_videos"]
-        else:
-            with torch.no_grad():
-                if is_image_batch:
-                    lq_videos = batch["lq_images"]
-                    hq_videos = batch["hq_images"]
-                else:
-                    lq_videos = batch["lq_videos"]
-                    hq_videos = batch["hq_videos"]
-
-                self.components.vae.to(self.accelerator.device)
-                latents = []
-                for i in range(lq_videos.shape[2]):
-                    frame = lq_videos[:, :, i:i+1, :, :]
-                    latent_i = self.encode_video(frame)
-                    latents.append(latent_i)
-                lq_latent = torch.cat(latents, dim=2)
+        hq_videos = batch["hq_videos"]
+        with torch.no_grad():
+            lq_latent = self._map_frames(self.encode_video, batch["lq_videos"])
 
         # hq videos: [-1, 1], [B, C, F, H, W]
         hq_videos = (hq_videos * 0.5 + 0.5).clamp(0.0, 1.0)
@@ -225,58 +176,15 @@ class DOVES2Trainer(Trainer):
         # from [B, F, C, H, W] to [B, C, F, H, W]
         latent_pred = latent_pred.permute(0, 2, 1, 3, 4)
         latent_pred = 1 / self.components.vae.config.scaling_factor * latent_pred
-        decoded_frames = []
-        for i in range(latent_pred.shape[2]):
-            latent_frame = latent_pred[:, :, i:i+1, :, :]
-            frame_decoded = self.components.vae.decode(latent_frame).sample
-            decoded_frames.append(frame_decoded)
-        video_generate = torch.cat(decoded_frames, dim=2)
+        video_generate = self._map_frames(self.decode_latents, latent_pred)
         video_generate = (video_generate * 0.5 + 0.5).clamp(0.0, 1.0)
 
         # Compute loss
-        loss_dict = {}
         mse_loss = F.mse_loss(video_generate.float(), hq_videos.float(), reduction="mean")
 
-        perceptual_loss = 0.0
-        for f in range(video_generate.shape[2]):
-            pred_frame = video_generate[:, :, f, :, :].to(dtype=torch.float32, device=self.accelerator.device)  # [B, C, H, W]
-            gt_frame = hq_videos[:, :, f, :, :].to(dtype=torch.float32, device=self.accelerator.device)
+        perceptual_loss = self._compute_perceptual_loss(video_generate, hq_videos)
 
-            if self.args.ea_dists_weight > 0:
-                dists_loss = self.dists_loss(pred_frame, gt_frame)
-                edge_loss = self.dists_loss(
-                    self.edge_detection_model(pred_frame), 
-                    self.edge_detection_model(gt_frame)
-                )
-                perceptual_loss = perceptual_loss + dists_loss + edge_loss
-            elif self.args.dists_weight > 0:
-                dists_loss = self.dists_loss(pred_frame, gt_frame)
-                perceptual_loss = perceptual_loss + dists_loss
-            elif self.args.ea_lpips_weight > 0:
-                lpips_loss = self.lpips_loss(pred_frame, gt_frame)
-                edge_loss = self.lpips_loss(
-                    self.edge_detection_model(pred_frame), 
-                    self.edge_detection_model(gt_frame)
-                )
-                perceptual_loss = perceptual_loss + lpips_loss + edge_loss
-            elif self.args.lpips_weight > 0:
-                lpips_loss = self.lpips_loss(pred_frame, gt_frame)
-                perceptual_loss = perceptual_loss + lpips_loss
-
-        if self.args.ea_dists_weight > 0:
-            perceptual_loss = perceptual_loss / (video_generate.shape[2] * 2)
-            perceptual_loss = perceptual_loss * self.args.ea_dists_weight
-        elif self.args.dists_weight > 0:
-            perceptual_loss = perceptual_loss / video_generate.shape[2]
-            perceptual_loss = perceptual_loss * self.args.dists_weight
-        elif self.args.ea_lpips_weight > 0:
-            perceptual_loss = perceptual_loss / (video_generate.shape[2] * 2)
-            perceptual_loss = perceptual_loss * self.args.ea_lpips_weight
-        elif self.args.lpips_weight > 0:
-            perceptual_loss = perceptual_loss / video_generate.shape[2]
-            perceptual_loss = perceptual_loss * self.args.lpips_weight
-        
-        if video_generate.shape[2] > 1:
+        if video_generate.shape[2] > 1 and self.args.frame_diff_weight != 0:
             # video_generate, hq_videos: [B, C, F, H, W]
             video_generate = video_generate.to(dtype=torch.float32, device=self.accelerator.device)
             hq_videos = hq_videos.to(dtype=torch.float32, device=self.accelerator.device)
@@ -289,12 +197,12 @@ class DOVES2Trainer(Trainer):
 
         loss = mse_loss + perceptual_loss + frame_diff_loss
 
-        loss_dict['perceptual_loss'] = perceptual_loss.detach().item() # original loss
-        loss_dict['mse_loss'] = mse_loss.detach().item()
-        loss_dict['frame_diff_loss'] = frame_diff_loss.detach().item()
-        loss_dict['loss'] = loss.detach().item()
-
-        return (loss, loss_dict)
+        return loss, {
+            "perceptual_loss": perceptual_loss.detach(),
+            "mse_loss": mse_loss.detach(),
+            "frame_diff_loss": frame_diff_loss.detach(),
+            "loss": loss.detach(),
+        }
 
     @override
     def validation_step(
@@ -309,10 +217,7 @@ class DOVES2Trainer(Trainer):
         # [F, C, H, W]
         H_, W_ = video.shape[2], video.shape[3]
         video = torch.nn.functional.interpolate(video, size=(H_*4, W_*4), mode="bilinear", align_corners=False)
-        self.__frame_transform = transforms.Compose(
-            [transforms.Lambda(lambda x: x / 255.0 * 2.0 - 1.0)] # -1, 1
-        )
-        video = torch.stack([self.__frame_transform(f) for f in video], dim=0)
+        video = normalize_video(video)
         video = video.unsqueeze(0)
         # [B, C, F, H, W]
         video = video.permute(0, 2, 1, 3, 4).contiguous()

@@ -255,7 +255,7 @@ def make_temporal_chunks(F, chunk_len, overlap_t=8):
     Returns:
         time_chunks: List of (start_t, end_t) tuples
     """
-    if chunk_len == 0:
+    if chunk_len == 0 or F <= chunk_len:
         return [(0, F)]
 
     effective_stride = chunk_len - overlap_t
@@ -719,16 +719,14 @@ if __name__ == "__main__":
                                     region["out_h_start"]:region["out_h_end"],
                                     region["out_w_start"]:region["out_w_end"]] += 1
             
-            video_generate = output_video
-
             if (write_count == 0).any():
-                print("Error: Lack of write in region !!!")
-                exit()
+                raise RuntimeError(f"{video_name}: tiles left part of the output uncovered")
             if (write_count > 1).any():
-                print("Error: Write count > 1 in region !!!")
-                exit()
+                raise RuntimeError(f"{video_name}: tiles wrote part of the output more than once")
 
-            video_generate = remove_padding_and_extra_frames(video_generate, pad_f, pad_h*4, pad_w*4)
+            video_generate = remove_padding_and_extra_frames(
+                output_video, pad_f, pad_h * args.upscale, pad_w * args.upscale
+            )
             file_name = os.path.basename(video_path)
             output_path = os.path.join(args.output_path, file_name)
 

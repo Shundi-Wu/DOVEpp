@@ -9,10 +9,10 @@ from diffusers import (
     WanTransformer3DModel,
 )
 from PIL import Image
-from torchvision import transforms
 from transformers import AutoTokenizer, UMT5EncoderModel
 from typing_extensions import override
 
+from finetune.datasets.utils import normalize_video
 from finetune.schemas import Components
 from finetune.trainer import Trainer
 from finetune.utils import unwrap_model
@@ -176,8 +176,7 @@ class WanTrainerBase(Trainer):
             mode="bilinear",
             align_corners=False,
         )
-        frame_transform = transforms.Lambda(lambda x: x / 255.0 * 2.0 - 1.0)
-        video = torch.stack([frame_transform(frame) for frame in video], dim=0)
+        video = normalize_video(video)
         video = video.unsqueeze(0).permute(0, 2, 1, 3, 4).contiguous()
 
         with torch.no_grad():

@@ -13,14 +13,12 @@ from PIL import Image
 from transformers import AutoTokenizer, T5EncoderModel
 from typing_extensions import override
 
+from finetune.datasets.utils import normalize_video
 from finetune.schemas import Components
 from finetune.trainer import Trainer
 from finetune.utils import unwrap_model
 
 from ..utils import register
-from functools import partial
-from torchvision import transforms
-from diffusers.pipelines.cogvideo.pipeline_output import CogVideoXPipelineOutput
 
 class DOVES1Trainer(Trainer):
     UNLOAD_LIST = ["text_encoder", "vae"]
@@ -86,33 +84,6 @@ class DOVES1Trainer(Trainer):
         return prompt_embedding
 
     @override
-    def collate_fn(self, samples: List[Dict[str, Any]]) -> Dict[str, Any]:
-        ret = {"encoded_hq_videos": [], "encoded_lq_videos": [], "hq_videos": [], "lq_videos": [], "prompts": [], "prompt_embeddings": [], "video_metadatas": [], "encoded_video_metadatas": []}
-
-        for sample in samples:
-            ret["hq_videos"].append(sample["hq_video"])
-            ret["lq_videos"].append(sample["lq_video"])
-            ret["prompts"].append(sample["prompt"])
-            ret["prompt_embeddings"].append(sample["prompt_embedding"])
-            ret["video_metadatas"].append(sample["video_metadata"])
-            if sample["encoded_hq_video"] != None:
-                ret["encoded_hq_videos"].append(sample["encoded_hq_video"])
-            if sample["encoded_lq_video"] != None:
-                ret["encoded_lq_videos"].append(sample["encoded_lq_video"])
-            if sample["encoded_video_metadata"] != None:
-                ret["encoded_video_metadatas"].append(sample["encoded_video_metadata"])
-
-        ret["hq_videos"] = torch.stack(ret["hq_videos"])
-        ret["lq_videos"] = torch.stack(ret["lq_videos"])
-        ret["prompt_embeddings"] = torch.stack(ret["prompt_embeddings"])
-        if len(ret["encoded_hq_videos"]) > 0:
-            ret["encoded_hq_videos"] = torch.stack(ret["encoded_hq_videos"])
-        if len(ret["encoded_lq_videos"]) > 0:
-            ret["encoded_lq_videos"] = torch.stack(ret["encoded_lq_videos"])
-
-        return ret
-
-    @override
     def compute_loss(self, batch) -> torch.Tensor:
         prompt_embedding = batch["prompt_embeddings"]
         if self.args.is_latent:
@@ -120,7 +91,6 @@ class DOVES1Trainer(Trainer):
             hq_latent = batch["encoded_hq_videos"]
         else:
             with torch.no_grad():
-                self.components.vae.to(self.accelerator.device)
                 lq_videos = batch["lq_videos"]
                 hq_videos = batch["hq_videos"]
                 mix_videos = torch.cat([lq_videos, hq_videos], dim=0).to(self.accelerator.device)
@@ -221,10 +191,7 @@ class DOVES1Trainer(Trainer):
         # [F, C, H, W]
         H_, W_ = video.shape[2], video.shape[3]
         video = torch.nn.functional.interpolate(video, size=(H_*4, W_*4), mode="bilinear", align_corners=False)
-        self.__frame_transform = transforms.Compose(
-            [transforms.Lambda(lambda x: x / 255.0 * 2.0 - 1.0)] # -1, 1
-        )
-        video = torch.stack([self.__frame_transform(f) for f in video], dim=0)
+        video = normalize_video(video)
         video = video.unsqueeze(0)
         # [B, C, F, H, W]
         video = video.permute(0, 2, 1, 3, 4).contiguous()

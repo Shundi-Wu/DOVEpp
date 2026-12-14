@@ -1,8 +1,6 @@
-import logging
-import os
 import shutil
 from pathlib import Path
-from typing import Any, Dict, List, Union
+from typing import List, Union
 
 from accelerate.logging import get_logger
 
@@ -12,16 +10,13 @@ from finetune.constants import LOG_LEVEL, LOG_NAME
 logger = get_logger(LOG_NAME, LOG_LEVEL)
 
 
-def find_files(dir: Union[str, Path], prefix: str = "checkpoint") -> List[str]:
-    if not isinstance(dir, Path):
-        dir = Path(dir)
-    if not dir.exists():
-        return []
-    checkpoints = os.listdir(dir.as_posix())
-    checkpoints = [c for c in checkpoints if c.startswith(prefix)]
-    checkpoints = sorted(checkpoints, key=lambda x: int(x.split("-")[1]))
-    checkpoints = [dir / c for c in checkpoints]
-    return checkpoints
+def find_files(directory: Union[str, Path], prefix: str = "checkpoint") -> List[Path]:
+    checkpoints = (
+        path for path in Path(directory).glob(f"{prefix}-*")
+        if path.name.removeprefix(f"{prefix}-").isdecimal()
+        and path.is_dir() and not path.is_symlink()
+    )
+    return sorted(checkpoints, key=lambda path: int(path.name.rsplit("-", 1)[1]))
 
 
 def delete_files(dirs: Union[str, List[str], Path, List[Path]]) -> None:

@@ -1,45 +1,27 @@
-import hashlib
+import math
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, List, Tuple
+from typing import TYPE_CHECKING, Any, Dict
 
+import numpy as np
 import torch
 import torch.nn.functional as F
-from accelerate.logging import get_logger
-from safetensors.torch import load_file, save_file
-from torch.utils.data import Dataset
-from torchvision import transforms
-from typing_extensions import override
-
-from finetune.constants import LOG_LEVEL, LOG_NAME
-from finetune.datasets.degradation import RandomBlur, RandomResize, RandomNoise, RandomJPEGCompression, RandomVideoCompression, DegradationsWithShuffle
-from finetune.datasets.utils import read_video_frames, random_crop_frames, paired_random_crop_video, read_video_or_image
-
-from .utils import (
-    load_prompts,
-    load_videos,
-    load_videos_with_root,
-    preprocess_video_with_buckets,
-    preprocess_video_with_resize,
-    random_crop,
-    resize_random_crop,
-)
-
 import yaml
-import math
-import numpy as np
+
+from .degradation import (
+    DegradationsWithShuffle, RandomBlur, RandomJPEGCompression, RandomNoise,
+    RandomResize, RandomVideoCompression,
+)
+from .sampling import TrainingDataset
+from .utils import (
+    PromptCache, load_prompts, load_videos_with_root, normalize_video,
+    paired_random_crop_video, random_crop_frames, read_video_frames, read_video_or_image,
+)
 
 if TYPE_CHECKING:
     from finetune.trainer import Trainer
 
-# Must import after torch because this can sometimes lead to a nasty segmentation fault, or stack smashing error
-# Very few bug reports but it happens. Look in decord Github issues for more relevant information.
-import decord  # isort:skip
 
-decord.bridge.set_bridge("torch")
-
-logger = get_logger(LOG_NAME, LOG_LEVEL)
-
-class RealSRImageVideoDataset(Dataset):
+class RealSRImageVideoDataset(TrainingDataset):
     def __init__(
         self,
         data_root: str,
@@ -74,26 +56,11 @@ class RealSRImageVideoDataset(Dataset):
             self.prompts = [''] * len(self.videos)
         else:
             self.prompts = load_prompts(caption_column)
-        self.prompt_cache = prompt_cache
-        self.device = device
-        self.encode_video = trainer.encode_video
-        self.encode_text = trainer.encode_text
-        self.trainer = trainer
-        self.is_cache = trainer.args.is_cache
-        self.is_latent = trainer.args.is_latent
+        self.prompt_cache = PromptCache(data_root / "cache" / prompt_cache, self.prompts, trainer)
         self.crop_mode = trainer.args.crop_mode
-        empty_prompt_dir = self.trainer.args.data_root / "cache" / self.prompt_cache / "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855.safetensors"
-        if trainer.args.empty_prompt and empty_prompt_dir.exists():
-            self.empty_prompt = load_file(empty_prompt_dir)["prompt_embedding"]
-        else:
-            self.empty_prompt = None
         self.max_num_frames = max_num_frames
         self.height = height
         self.width = width
-
-        self.__frame_transform = transforms.Compose(
-            [transforms.Lambda(lambda x: x / 255.0 * 2.0 - 1.0)] # -1, 1
-        )
 
         with open(trainer.args.degradation_config, 'r') as f:
             self.opt = yaml.safe_load(f)
@@ -126,83 +93,16 @@ class RealSRImageVideoDataset(Dataset):
     def __len__(self) -> int:
         return len(self.videos)
 
-    def __getitem__(self, index: int) -> Dict[str, Any]:
-        if isinstance(index, list):
-            return index
-        prompt = self.prompts[index]
-        train_resolution_str = "x".join(str(x) for x in self.trainer.args.train_resolution)
-
-        # Image
-        # The image and video lists are independent and commonly have different
-        # lengths. Cycle the shorter image list across the video-length epoch.
-        image_path = self.images[index % len(self.images)]
-        # [B, C, F, H, W]
-        image_lq_frames_resize, image_hq_frames = self.preprocess_image_video(image_path, 'image')
-
-        # Video
-        video_path = self.videos[index]
-        video_lq_frames_resize, video_hq_frames = self.preprocess_image_video(video_path, 'video')
-        
-
-        cache_dir = self.trainer.args.data_root / "cache"
-
-        prompt_embeddings_dir = cache_dir / self.prompt_cache
-        prompt_embeddings_dir.mkdir(parents=True, exist_ok=True)
-        prompt_hash = str(hashlib.sha256(prompt.encode()).hexdigest())
-        prompt_embedding_path = prompt_embeddings_dir / (prompt_hash + ".safetensors")
-
-        if self.empty_prompt is not None:
-            # print(f"Using empty prompt embedding")
-            prompt_embedding = self.empty_prompt
-        elif prompt_embedding_path.exists():
-            prompt_embedding = load_file(prompt_embedding_path)["prompt_embedding"]
-            logger.debug(
-                f"process {self.trainer.accelerator.process_index}: Loaded prompt embedding from {prompt_embedding_path}",
-                main_process_only=False,
-            )
-        else:
-            # 不能多进程处理
-            prompt_embedding = self.encode_text(prompt)[0].to("cpu")
-            if self.is_cache:
-                save_file({"prompt_embedding": prompt_embedding.to("cpu")}, prompt_embedding_path)
-                logger.info(
-                    f"Saved prompt embedding to {prompt_embedding_path}", main_process_only=False
-                )
-
-        encoded_hq_video = None
-        encoded_lq_video = None
-
-        if self.is_latent:
-            # TODO
-            raise ValueError(
-                f"TODO: Implementation RealSRImageVideoDataset is_latent"
-            )
-        
-        # shape of encoded_video: [C, F, H, W]
-        # shape of video_frames: [B, C, F, H, W]
+    def get_sample(self, index: int, mode: str) -> Dict[str, Any]:
+        # The sampler has already selected one modality for the entire batch.
+        path = self.images[index % len(self.images)] if mode == 'image' else self.videos[index]
+        lq, hq = self.preprocess_image_video(path, mode)
         return {
-            "prompt": prompt,
-            "hq_video": video_hq_frames[0],
-            "lq_video": video_lq_frames_resize[0],
-            "hq_image": image_hq_frames[0],
-            "lq_image": image_lq_frames_resize[0],
-            "prompt_embedding": prompt_embedding,
-            "encoded_hq_video": encoded_hq_video,
-            "encoded_lq_video": encoded_lq_video,
-            "video_metadata": {
-                "num_frames": video_hq_frames.shape[2],
-                "height": video_hq_frames.shape[3],
-                "width": video_hq_frames.shape[4],
-            },
-            "encoded_video_metadata": (
-                {
-                    "num_frames": encoded_hq_video.shape[1],
-                    "height": encoded_hq_video.shape[2],
-                    "width": encoded_hq_video.shape[3],
-                } if encoded_hq_video is not None else None
-            ),
+            "hq_video": hq[0],
+            "lq_video": lq[0],
+            "prompt_embedding": self.prompt_cache(self.prompts[index]),
         }
-    
+
     def preprocess_image_video(self, item_path: Path, mode: str):
         # Current shape of frames: [F, C, H, W]
         item_hq_frames, item_lq_frames = self.preprocess(item_path, mode)
@@ -210,11 +110,11 @@ class RealSRImageVideoDataset(Dataset):
         item_lq_frames_resize = F.interpolate(item_lq_frames, size=(H_, W_), mode="bilinear", align_corners=False)
 
         # Convert to [B, C, F, H, W]
-        item_hq_frames = self.video_transform(item_hq_frames)
+        item_hq_frames = normalize_video(item_hq_frames)
         item_hq_frames = item_hq_frames.unsqueeze(0)
         item_hq_frames = item_hq_frames.permute(0, 2, 1, 3, 4).contiguous()
         # Convert to [B, C, F, H, W]
-        item_lq_frames_resize = self.video_transform(item_lq_frames_resize)
+        item_lq_frames_resize = normalize_video(item_lq_frames_resize)
         item_lq_frames_resize = item_lq_frames_resize.unsqueeze(0)
         item_lq_frames_resize = item_lq_frames_resize.permute(0, 2, 1, 3, 4).contiguous()
         return item_lq_frames_resize, item_hq_frames
@@ -273,23 +173,6 @@ class RealSRImageVideoDataset(Dataset):
             # TODO
             raise NotImplementedError(f"Crop mode {self.crop_mode} not implemented")
 
-    def video_transform(self, frames: torch.Tensor) -> torch.Tensor:
-        """
-        Applies transformations to a video.
-
-        Args:
-            frames (torch.Tensor): A 4D tensor representing a video
-                with shape [F, C, H, W] where:
-                - F is number of frames
-                - C is number of channels (3 for RGB)
-                - H is height
-                - W is width
-
-        Returns:
-            torch.Tensor: The transformed video tensor with the same shape as the input
-        """
-        return torch.stack([self.__frame_transform(f) for f in frames], dim=0)
-    
     def init_degradtion(self, opt) -> None:
         # Initialize first degradation operations
         self.random_blur_1 = RandomBlur(

@@ -1,75 +1,30 @@
 #!/usr/bin/env bash
+set -euo pipefail
 
-# UDM10
-python inference_script.py \
-    --input_dir datasets/test/UDM10/LQ-Video \
-    --model_path pretrained_models/DOVE \
-    --output_path results/DOVE/UDM10 \
-    --is_vae_st \
+run_dataset() {
+    local dataset=$1 upscale=$2
+    local root="datasets/test/$dataset" output="results/DOVE/$dataset"
+    local eval_args=(--metrics clipiqa)
+    if [[ $dataset != VideoLQ ]]; then
+        if [[ ! -d "$root/GT" ]]; then
+            echo "Missing ground-truth directory: $root/GT" >&2
+            return 1
+        fi
+        eval_args=(--gt "$root/GT" --metrics psnr,ssim,lpips,dists,clipiqa)
+    fi
 
-python eval_metrics.py \
-    --gt datasets/test/UDM10/GT \
-    --pred results/DOVE/UDM10 \
-    --metrics psnr,ssim,lpips,dists,clipiqa
+    python inference_script.py \
+        --input_dir "$root/LQ-Video" \
+        --model_path pretrained_models/DOVE \
+        --output_path "$output" \
+        --is_vae_st --upscale "$upscale"
 
-# SPMCS
-python inference_script.py \
-    --input_dir datasets/test/SPMCS/LQ-Video \
-    --model_path pretrained_models/DOVE \
-    --output_path results/DOVE/SPMCS \
-    --is_vae_st \
+    python eval_metrics.py --pred "$output" "${eval_args[@]}"
+}
 
-python eval_metrics.py \
-    --gt datasets/test/UDM10/GT \
-    --pred results/DOVE/SPMCS \
-    --metrics psnr,ssim,lpips,dists,clipiqa
-
-# YouHQ40
-python inference_script.py \
-    --input_dir datasets/test/YouHQ40/LQ-Video \
-    --model_path pretrained_models/DOVE \
-    --output_path results/DOVE/YouHQ40 \
-    --is_vae_st \
-
-python eval_metrics.py \
-    --gt datasets/test/UDM10/GT \
-    --pred results/DOVE/YouHQ40 \
-    --metrics psnr,ssim,lpips,dists,clipiqa
-
-# RealVSR
-python inference_script.py \
-    --input_dir datasets/test/RealVSR/LQ-Video \
-    --model_path pretrained_models/DOVE \
-    --output_path results/DOVE/RealVSR \
-    --is_vae_st \
-    --upscale 1 \
-
-python eval_metrics.py \
-    --gt datasets/test/UDM10/GT \
-    --pred results/DOVE/RealVSR \
-    --metrics psnr,ssim,lpips,dists,clipiqa
-
-# MVSR4x
-python inference_script.py \
-    --input_dir datasets/test/MVSR4x/LQ-Video \
-    --model_path pretrained_models/DOVE \
-    --output_path results/DOVE/MVSR4x \
-    --is_vae_st \
-    --upscale 1 \
-
-python eval_metrics.py \
-    --gt datasets/test/UDM10/GT \
-    --pred results/DOVE/MVSR4x \
-    --metrics psnr,ssim,lpips,dists,clipiqa
-
-# VideoLQ
-python inference_script.py \
-    --input_dir datasets/test/VideoLQ/LQ-Video \
-    --model_path pretrained_models/DOVE \
-    --output_path results/DOVE/VideoLQ \
-    --is_vae_st \
-
-python eval_metrics.py \
-    --gt datasets/test/UDM10/GT \
-    --pred results/DOVE/VideoLQ \
-    --metrics clipiqa
+run_dataset UDM10 4
+run_dataset SPMCS 4
+run_dataset YouHQ40 4
+run_dataset RealVSR 1
+run_dataset MVSR4x 1
+run_dataset VideoLQ 4

@@ -1,9 +1,12 @@
+import hashlib
 import logging
 from pathlib import Path
 from typing import List, Tuple
+from uuid import uuid4
 
 import cv2
 import torch
+from safetensors.torch import load_file, save_file
 from torchvision.transforms.functional import resize
 
 try:
@@ -30,6 +33,54 @@ decord.bridge.set_bridge("torch")
 
 
 ##########  loaders  ##########
+
+
+def normalize_video(frames: torch.Tensor) -> torch.Tensor:
+    return frames / 255.0 * 2.0 - 1.0
+
+
+def prompt_filename(prompt: str) -> str:
+    return hashlib.sha256(prompt.encode()).hexdigest() + ".safetensors"
+
+
+def save_cache(tensors: dict, path: Path) -> None:
+    # A reader must never see a partial file, even on a shared filesystem.
+    tmp = path.with_suffix(f".{uuid4().hex}.tmp")
+    try:
+        save_file(tensors, tmp)
+        tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+class PromptCache:
+    def __init__(self, directory: Path, prompts: List[str], trainer):
+        self.empty = None
+        if trainer.args.empty_prompt:
+            self.empty = load_file(directory / prompt_filename(""))["prompt_embedding"]
+            return
+
+        directory.mkdir(parents=True, exist_ok=True)
+        self.paths = {p: directory / prompt_filename(p) for p in set(prompts) | {""}}
+        self.encode = trainer.encode_text
+        self.write = trainer.args.is_cache
+
+    def precompute(self, rank: int, world_size: int):
+        if self.empty is None and self.write:
+            for prompt in sorted(self.paths)[rank::world_size]:
+                if not self.paths[prompt].exists():
+                    self(prompt)
+
+    def __call__(self, prompt: str) -> torch.Tensor:
+        if self.empty is not None:
+            return self.empty
+        path = self.paths[prompt]
+        if path.exists():
+            return load_file(path)["prompt_embedding"]
+        embedding = self.encode(prompt)[0].detach().cpu().contiguous()
+        if self.write:
+            save_cache({"prompt_embedding": embedding}, path)
+        return embedding
 
 
 def load_prompts(prompt_path: Path) -> List[str]:
@@ -236,23 +287,19 @@ def preprocess_video_match(
     video_reader = decord.VideoReader(uri=video_path.as_posix())
     video_num_frames = len(video_reader)
     frames = video_reader.get_batch(list(range(video_num_frames)))
-    F, H, W, C = frames.shape
-    if is_match:
-        remainder = (F - 1) % 8
-        if remainder != 0:
-            last_frame = frames[-1:]
-            num_repeats = 8 - remainder
-            repeated_frames = last_frame.repeat(num_repeats, 1, 1, 1)
-            frames = torch.cat([frames, repeated_frames], dim=0)
-        
-        pad_h = (4 - H % 4) % 4
-        pad_w = (4 - W % 4) % 4
-        if pad_h > 0 or pad_w > 0:
-            # pad = (w_left, w_right, h_top, h_bottom)
-            frames = torch.nn.functional.pad(frames, pad=(0, 0, 0, pad_w, 0, pad_h))  # pad right and bottom
+    video = frames.float().permute(0, 3, 1, 2).contiguous()
+    return pad_validation_video(video) if is_match else video
 
-    # to F, C, H, W // 0 ~ 255
-    return frames.float().permute(0, 3, 1, 2).contiguous()
+
+def pad_validation_video(video: torch.Tensor) -> torch.Tensor:
+    frames, _, height, width = video.shape
+    extra = (1 - frames) % 8
+    if extra:
+        video = torch.cat([video, video[-1:].expand(extra, -1, -1, -1)])
+    if height % 4 or width % 4:
+        video = torch.nn.functional.pad(video, (0, -width % 4, 0, -height % 4))
+    return video
+
 
 def random_crop(video_path, frame_size=25, height=256, width=256):
     """
@@ -327,18 +374,6 @@ def resize_random_crop(video_path, frame_size=25, height=256, width=256):
     left = random.randint(0, new_W - width)
     cropped = frames_resized[beg_frame:beg_frame + frame_size, :, top:top + height, left:left + width]  # [frame_size, C, H, W]
     return cropped.contiguous()
-
-def crop_padded_video(artifact_value, ref_video):
-    F, _, target_h, target_w = ref_video.shape
-
-    artifact_value = artifact_value[:F]
-
-    cropped_imgs = []
-    for img in artifact_value:
-        cropped = img.crop((0, 0, target_w, target_h))  # (left, upper, right, lower)
-        cropped_imgs.append(cropped)
-
-    return cropped_imgs
 
 def save_and_reload_video(video_tensor, temp_path, fps=8):
     if write_video is None or read_video is None:

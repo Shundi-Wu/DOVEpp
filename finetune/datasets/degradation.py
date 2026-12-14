@@ -618,15 +618,16 @@ class DegradationsWithShuffle:
         return degradations
 
     def __call__(self, results):
-        # shuffle degradations
+        # Keep the starting order independent of earlier samples in this worker.
+        degradations = self.degradations.copy()
         if len(self.shuffle_idx) > 0:
             shuffle_list = [self.degradations[i] for i in self.shuffle_idx]
             np.random.shuffle(shuffle_list)
             for i, idx in enumerate(self.shuffle_idx):
-                self.degradations[idx] = shuffle_list[i]
+                degradations[idx] = shuffle_list[i]
 
         # apply degradations to input
-        for degradation in self.degradations:
+        for degradation in degradations:
             if isinstance(degradation, (tuple, list)):
                 for subdegrdation in degradation:
                     results = subdegrdation(results)
